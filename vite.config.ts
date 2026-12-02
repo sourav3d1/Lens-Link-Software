@@ -62,6 +62,7 @@ export default defineConfig(() => {
             /^\/downloads\//,
             /^\/ws/,
             /^\/phone-manifest\.webmanifest$/,
+            /^\/dev-sw\.js/,
           ],
           runtimeCaching: [
             {
@@ -80,8 +81,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
       {

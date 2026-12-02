@@ -253,6 +253,32 @@
         "updatedAt"
       ]
     },
+    "WifiDiscoveryGroup": {
+      "title": "WifiDiscoveryGroup",
+      "description": "Ephemeral zero-PII same-Wi-Fi PC discovery beacon keyed by a 32-char SHA-256 hash of the router egress IP.",
+      "type": "object",
+      "properties": {
+        "groupId": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 32,
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "entries": {
+          "type": "array",
+          "description": "Up to 6 active PC discovery entries encoded as roomCode|pcName|platform|heartbeatMs|phoneConnected."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["groupId", "entries", "createdAt", "updatedAt"]
+    },
     "AdminUser": {
       "title": "AdminUser",
       "description": "Verified administrator UID record.",
@@ -288,6 +314,10 @@
     "/webrtc_rooms/{roomCode}/viewers/{viewerId}": {
       "schema": { "$ref": "#/entities/VcamViewer" },
       "description": "Loopback WebRTC signaling channel between the PC Receiver and OBS Studio Browser Source."
+    },
+    "/wifi_discovery/{wifiGroupId}": {
+      "schema": { "$ref": "#/entities/WifiDiscoveryGroup" },
+      "description": "Ephemeral same-Wi-Fi PC auto-discovery beacons keyed by an irreversible 32-char SHA-256 network hash."
     },
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminUser" },

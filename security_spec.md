@@ -19,5 +19,7 @@
 8. **Size Exhaustion / Value Poisoning**: `sizeBytes: 99999999` or `zipBase64` exceeding 900,000 chars or invalid `contentType: 'text/html'`.
 9. **Client Timestamp Forgery**: `createdAt` or `updatedAt` set to a client clock timestamp instead of `request.time`.
 10. **Immortal Field Mutation on Update**: Admin update attempts to alter `createdAt` or `bundleId`.
-11. **Unauthorized Collection Scrape (`list`)**: Client runs `getDocs(collection(db, 'download_bundles'))` or `getDocs(collection(db, 'admins'))`.
+11. **Unauthorized Collection Scrape (`list`)**: Client runs `getDocs(collection(db, 'download_bundles'))`, `getDocs(collection(db, 'wifi_discovery'))`, `getDocs(collection(db, 'webrtc_rooms'))`, or `getDocs(collection(db, 'admins'))`.
 12. **Self-Assigned Admin Escalation**: Signed-in user attempts `setDoc('/admins/' + uid, { uid, role: 'admin' })`.
+13. **Wi-Fi Discovery ID Poisoning & Array Overflow**: Client writes to `/wifi_discovery/not-a-32-char-hex` or pushes `entries.size() > 6` or injects a ghost field or mutates `groupId`/`createdAt`.
+

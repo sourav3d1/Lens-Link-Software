@@ -28,13 +28,11 @@ export function isLocalLanHostname(hostname: string = window.location.hostname):
   return false;
 }
 
-export function getRtcConfiguration(localOnly: boolean): RTCConfiguration {
-  if (localOnly) {
-    return {
-      iceServers: [],
-      iceCandidatePoolSize: 4,
-    };
-  }
+export function getRtcConfiguration(_localOnly?: boolean): RTCConfiguration {
+  // Always include fast STUN servers alongside local LAN host candidates:
+  // WebRTC ICE automatically selects the direct local Wi-Fi host candidate first
+  // (lowest latency) while keeping srflx candidates as fallback when Chrome/Edge
+  // obfuscates PC LAN IPs with mDNS .local hostnames.
   return {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
@@ -477,12 +475,15 @@ export function buildVideoFilterCss(
   return filters.length > 0 ? filters.join(' ') : undefined;
 }
 
-export function preferHardwareVideoCodec(pc: RTCPeerConnection): void {
+export function preferHardwareVideoCodec(pc: RTCPeerConnection, isReceiver = false): void {
   try {
-    if (typeof RTCRtpSender === 'undefined' || typeof RTCRtpSender.getCapabilities !== 'function') {
-      return;
-    }
-    const caps = RTCRtpSender.getCapabilities('video');
+    const caps = isReceiver
+      ? typeof RTCRtpReceiver !== 'undefined' && typeof RTCRtpReceiver.getCapabilities === 'function'
+        ? RTCRtpReceiver.getCapabilities('video')
+        : null
+      : typeof RTCRtpSender !== 'undefined' && typeof RTCRtpSender.getCapabilities === 'function'
+        ? RTCRtpSender.getCapabilities('video')
+        : null;
     if (!caps || !Array.isArray(caps.codecs) || caps.codecs.length === 0) return;
 
     const h264: RTCRtpCodec[] = [];

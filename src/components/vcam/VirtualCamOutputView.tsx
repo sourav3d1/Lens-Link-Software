@@ -220,15 +220,62 @@ export function VirtualCamOutputView({ pairCode }: VirtualCamOutputViewProps) {
       }
     };
 
+    let unsubViewer: (() => void) | null = null;
+
+    const ensureViewerSub = () => {
+      if (unsubViewer || closed) return;
+      unsubViewer = subscribeToObsViewer(pairCode, (viewer) => {
+        if (closed || !viewer) return;
+
+        if (viewer.offerId && viewer.offerSdp && viewer.offerId !== lastHandledOfferId) {
+          processedPcIce.clear();
+          const initialIce: RTCIceCandidateInit[] = [];
+          if (Array.isArray(viewer.pcIceCandidates)) {
+            for (const encoded of viewer.pcIceCandidates) {
+              processedPcIce.add(encoded);
+              const decoded = decodeIceCandidate(encoded);
+              if (decoded) initialIce.push(decoded);
+            }
+          }
+          void handleOfferFromPc(viewer.offerId, viewer.offerSdp, initialIce);
+          return;
+        }
+
+        if (
+          Array.isArray(viewer.pcIceCandidates) &&
+          viewer.offerId &&
+          viewer.offerId === lastHandledOfferId
+        ) {
+          for (const encoded of viewer.pcIceCandidates) {
+            if (processedPcIce.has(encoded)) continue;
+            processedPcIce.add(encoded);
+            const decoded = decodeIceCandidate(encoded);
+            if (!decoded) continue;
+            if (pcRef.current && pcRef.current.remoteDescription) {
+              void pcRef.current.addIceCandidate(new RTCIceCandidate(decoded)).catch(() => {});
+            } else {
+              pendingIceRef.current.push(decoded);
+            }
+          }
+        }
+      });
+    };
+
     const unsubRoom = subscribeToRoom(pairCode, (room) => {
       if (closed) return;
       if (!room) {
         roomReady = false;
         requestedForLiveSession = false;
+        if (unsubViewer) {
+          unsubViewer();
+          unsubViewer = null;
+        }
         cleanupRtc();
         setStatusText(`Waiting for PC Receiver (${pairCode})`);
         return;
       }
+
+      ensureViewerSub();
 
       if (
         room.capabilities &&
@@ -268,47 +315,11 @@ export function VirtualCamOutputView({ pairCode }: VirtualCamOutputViewProps) {
       }
     });
 
-    const unsubViewer = subscribeToObsViewer(pairCode, (viewer) => {
-      if (closed || !viewer) return;
-
-      if (viewer.offerId && viewer.offerSdp && viewer.offerId !== lastHandledOfferId) {
-        processedPcIce.clear();
-        const initialIce: RTCIceCandidateInit[] = [];
-        if (Array.isArray(viewer.pcIceCandidates)) {
-          for (const encoded of viewer.pcIceCandidates) {
-            processedPcIce.add(encoded);
-            const decoded = decodeIceCandidate(encoded);
-            if (decoded) initialIce.push(decoded);
-          }
-        }
-        void handleOfferFromPc(viewer.offerId, viewer.offerSdp, initialIce);
-        return;
-      }
-
-      if (
-        Array.isArray(viewer.pcIceCandidates) &&
-        viewer.offerId &&
-        viewer.offerId === lastHandledOfferId
-      ) {
-        for (const encoded of viewer.pcIceCandidates) {
-          if (processedPcIce.has(encoded)) continue;
-          processedPcIce.add(encoded);
-          const decoded = decodeIceCandidate(encoded);
-          if (!decoded) continue;
-          if (pcRef.current && pcRef.current.remoteDescription) {
-            void pcRef.current.addIceCandidate(new RTCIceCandidate(decoded)).catch(() => {});
-          } else {
-            pendingIceRef.current.push(decoded);
-          }
-        }
-      }
-    });
-
     return () => {
       closed = true;
       clearTimers();
       unsubRoom();
-      unsubViewer();
+      if (unsubViewer) unsubViewer();
       cleanupRtc();
     };
   }, [pairCode, forceFramesMode]);

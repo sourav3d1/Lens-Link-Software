@@ -47,6 +47,8 @@ import {
   createOrResetPcRoom,
   decodeIceCandidate,
   encodeIceCandidate,
+  publishWifiDiscoveryBeacon,
+  removeWifiDiscoveryBeacon,
   subscribeToObsViewer,
   subscribeToRoom,
   updateObsViewerFromPc,
@@ -148,6 +150,7 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
 
   const [connectionStatus, setConnectionStatus] = useState<LensLinkConnectionStatus>('searching');
   const [wsReachable, setWsReachable] = useState<boolean>(true);
+  const [firestoreReady, setFirestoreReady] = useState<boolean>(true);
   const [firewallWarning, setFirewallWarning] = useState<string | null>(null);
   const [showQrModal, setShowQrModal] = useState(false);
 
@@ -201,8 +204,15 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
   const pcIceBufferRef = useRef<string[]>([]);
   const pcIceFlushTimerRef = useRef<number | null>(null);
   const firestoreNonceRef = useRef({ restart: 0, focus: 0 });
+  // Stable refs so WebSocket and Firestore effects never tear down on state changes
   const settingsRef = useRef<CameraSettings>(settings);
   settingsRef.current = settings;
+  const phoneOnlineRef = useRef<boolean>(phoneOnline);
+  phoneOnlineRef.current = phoneOnline;
+  const pcNameRef = useRef<string>(pcName);
+  pcNameRef.current = pcName;
+  const roomCodeRef = useRef<string>(roomCode);
+  roomCodeRef.current = roomCode;
 
   // Loopback OBS / Chrome Extension viewer PeerConnections
   const vcamWebPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
@@ -217,9 +227,16 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
     return window.location.origin;
   }, [networkInfo]);
 
+  const mobileOrigin = useMemo(() => {
+    if (networkInfo?.mobileOrigin) return networkInfo.mobileOrigin;
+    return preferredOrigin.includes('://ais-dev-')
+      ? preferredOrigin.replace('://ais-dev-', '://ais-pre-')
+      : preferredOrigin;
+  }, [networkInfo, preferredOrigin]);
+
   const mobileJoinUrl = useMemo(
-    () => `${preferredOrigin}/phone?code=${encodeURIComponent(roomCode)}`,
-    [preferredOrigin, roomCode]
+    () => `${mobileOrigin}/phone?code=${encodeURIComponent(roomCode)}`,
+    [mobileOrigin, roomCode]
   );
 
   // Fetch LAN info + available audio outputs (for Virtual Mic routing)
@@ -328,17 +345,26 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
   const handleIncomingOffer = useCallback(
     async (
       sdp: string,
-      source: 'ws' | 'firestore',
+      _source: 'ws' | 'firestore',
       offerId?: string,
       activeCode?: string
     ) => {
       if (manuallyDisconnectedRef.current) return;
-      const targetCode = activeCode || roomCode;
+      const targetCode = activeCode || roomCodeRef.current;
+      const effectiveOfferId =
+        offerId && offerId.trim().length > 0 ? offerId.trim() : `ws-${sdp.slice(0, 64)}`;
+
+      // Critical: deduplicate identical offers arriving via both WS and Firestore
+      // so we NEVER destroy an in-progress PeerConnection mid-handshake.
+      if (effectiveOfferId === lastProcessedOfferIdRef.current) {
+        return;
+      }
+      lastProcessedOfferIdRef.current = effectiveOfferId;
+
       setConnectionStatus('connecting');
       closePeerConnection();
 
-      const localOnly = isLocalLanHostname();
-      const pc = new RTCPeerConnection(getRtcConfiguration(localOnly));
+      const pc = new RTCPeerConnection(getRtcConfiguration(isLocalLanHostname()));
       rtcPcRef.current = pc;
       pcIceBufferRef.current = [];
       processedPhoneIceRef.current.clear();
@@ -370,6 +396,9 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
         applyLowLatencyReceiver(pc);
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
+          videoRef.current.onloadedmetadata = () => {
+            videoRef.current?.play().catch(() => {});
+          };
           videoRef.current.play().catch(() => {});
         }
         if (event.track.kind === 'video') {
@@ -382,9 +411,14 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
       pc.onicecandidate = (event) => {
         if (!event.candidate) return;
         const init = event.candidate.toJSON();
-        if (source === 'ws') {
-          sendWs({ type: 'rtc:ice-candidate', candidate: init, target: 'phone' });
-        }
+        // Always emit over both WebSocket (if reachable) and Firestore so whichever
+        // path reaches the smartphone delivers ICE candidates immediately.
+        sendWs({
+          type: 'rtc:ice-candidate',
+          offerId: effectiveOfferId,
+          candidate: init,
+          target: 'phone',
+        });
         const encoded = encodeIceCandidate(init);
         if (encoded && pcIceBufferRef.current.length < 24) {
           pcIceBufferRef.current.push(encoded);
@@ -392,27 +426,31 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
         }
       };
 
-      pc.onconnectionstatechange = () => {
+      const handleStateUpdate = () => {
         const st = pc.connectionState;
-        if (st === 'connected') {
+        const iceSt = pc.iceConnectionState;
+        if (st === 'connected' || iceSt === 'connected' || iceSt === 'completed') {
           setConnectionStatus('connected');
           setFirewallWarning(null);
-        } else if (st === 'connecting') {
+        } else if (st === 'connecting' || iceSt === 'checking') {
           setConnectionStatus('connecting');
-        } else if (st === 'failed') {
+        } else if (st === 'failed' || iceSt === 'failed') {
           setConnectionStatus('disconnected');
           setHasLiveVideo(false);
           setFirewallWarning(
-            'Video stream blocked on local Wi-Fi. Check that both devices share the same Wi-Fi network and Windows Firewall allows Private network traffic.'
+            'Video stream blocked on local Wi-Fi. Check that both devices share the same Wi-Fi network (not Guest isolation) and Windows Firewall allows Private network traffic.'
           );
         } else if (st === 'disconnected') {
-          setConnectionStatus(phoneOnline ? 'connecting' : 'searching');
+          setConnectionStatus(phoneOnlineRef.current ? 'connecting' : 'searching');
         }
       };
 
+      pc.onconnectionstatechange = handleStateUpdate;
+      pc.oniceconnectionstatechange = handleStateUpdate;
+
       try {
         await pc.setRemoteDescription({ type: 'offer', sdp });
-        preferHardwareVideoCodec(pc);
+        preferHardwareVideoCodec(pc, true);
 
         for (const cand of pendingIceRef.current) {
           await pc.addIceCandidate(cand).catch(() => {});
@@ -422,26 +460,30 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
 
-        if (source === 'ws') {
-          sendWs({
-            type: 'rtc:answer',
-            sdp: answer.sdp,
-            target: 'phone',
-          });
-        }
-        if (offerId) {
-          await updatePcRoomFields(targetCode, {
-            answerForOfferId: offerId,
-            answerSdp: answer.sdp || '',
-            pcIceCandidates: pcIceBufferRef.current,
-          });
-        }
+        // Always send answer via BOTH WebSocket and Firestore so connection succeeds
+        // even when PC and smartphone are on different origins (e.g. dev vs shared URL).
+        sendWs({
+          type: 'rtc:answer',
+          offerId: effectiveOfferId,
+          sdp: answer.sdp,
+          target: 'phone',
+        });
+        await updatePcRoomFields(targetCode, {
+          pcOnline: true,
+          answerForOfferId: effectiveOfferId,
+          answerSdp: answer.sdp || '',
+          pcIceCandidates: [...pcIceBufferRef.current],
+        });
       } catch {
+        lastProcessedOfferIdRef.current = '';
         setConnectionStatus('disconnected');
       }
     },
-    [closePeerConnection, flushPcIceToFirestore, phoneOnline, roomCode, sendWs]
+    [closePeerConnection, flushPcIceToFirestore, sendWs]
   );
+
+  const handleIncomingOfferRef = useRef(handleIncomingOffer);
+  handleIncomingOfferRef.current = handleIncomingOffer;
 
   // OBS / Virtual Camera Loopback PeerConnection Creator
   const createObsLoopbackOffer = useCallback(
@@ -518,7 +560,11 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
     [roomCode, sendWs]
   );
 
+  const createObsLoopbackOfferRef = useRef(createObsLoopbackOffer);
+  createObsLoopbackOfferRef.current = createObsLoopbackOffer;
+
   // Primary WebSocket Connection + Local Wi-Fi PC Announcement
+  // Depends ONLY on [roomCode] so state changes (like phoneOnline) NEVER close the socket.
   useEffect(() => {
     let active = true;
     let reconnectTimer: number | null = null;
@@ -535,7 +581,7 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
           JSON.stringify({
             type: 'room:create',
             code: roomCode,
-            pcName,
+            pcName: pcNameRef.current,
             platform: 'Windows Desktop',
             sessionToken: sessionTokenRef.current,
           })
@@ -561,7 +607,6 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
           }
         } else if (type === 'room:status') {
           const isPhoneOn = Boolean(msg.phoneOnline);
-          setPhoneOnline(isPhoneOn);
           setVcamBridgeCount(Number(msg.vcamBridgeCount || 0));
           setVcamWebCount(Number(msg.vcamWebCount || 0));
           setVcamWebFrameCount(Number(msg.vcamWebFrameCount || 0));
@@ -578,15 +623,21 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
           if (msg.telemetry && typeof msg.telemetry === 'object') {
             setTelemetry(msg.telemetry as PhoneTelemetry);
           }
-          if (!manuallyDisconnectedRef.current) {
-            setConnectionStatus((prev) => {
-              if (prev === 'connected' && isPhoneOn) return 'connected';
-              if (isPhoneOn) return 'device-found';
-              return 'searching';
-            });
-          }
-          if (!isPhoneOn) {
-            closePeerConnection();
+          if (isPhoneOn) {
+            setPhoneOnline(true);
+            if (!manuallyDisconnectedRef.current) {
+              setConnectionStatus((prev) => (prev === 'connected' ? 'connected' : 'device-found'));
+            }
+          } else {
+            // Do not tear down an active Firestore-signaled WebRTC connection just because
+            // the phone connected from a different origin (e.g. Shared URL vs Dev URL).
+            const rtcState = rtcPcRef.current?.connectionState;
+            if (rtcState !== 'connected' && rtcState !== 'connecting') {
+              setPhoneOnline(false);
+              if (!manuallyDisconnectedRef.current) {
+                setConnectionStatus('searching');
+              }
+            }
           }
         } else if (type === 'camera:capabilities' && msg.capabilities) {
           setCapabilities(msg.capabilities as CameraCapabilities);
@@ -598,7 +649,8 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
         } else if (type === 'camera:settings' && msg.settings && msg.from === 'phone') {
           setSettings((prev) => ({ ...prev, ...(msg.settings as Partial<CameraSettings>) }));
         } else if (type === 'rtc:offer' && typeof msg.sdp === 'string') {
-          void handleIncomingOffer(msg.sdp, 'ws');
+          const incomingOfferId = typeof msg.offerId === 'string' ? msg.offerId : undefined;
+          void handleIncomingOfferRef.current(msg.sdp, 'ws', incomingOfferId, roomCode);
         } else if (type === 'rtc:ice-candidate' && msg.candidate) {
           if (msg.from === 'vcam-web' && typeof msg.peerId === 'string') {
             const vPeer = vcamWebPeersRef.current.get(msg.peerId);
@@ -619,7 +671,7 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
             void vPeer.setRemoteDescription({ type: 'answer', sdp: msg.sdp }).catch(() => {});
           }
         } else if (type === 'vcam:request-offer' && typeof msg.peerId === 'string') {
-          void createObsLoopbackOffer(msg.peerId, false);
+          void createObsLoopbackOfferRef.current(msg.peerId, false);
         }
       };
 
@@ -644,96 +696,155 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
         // Ignore
       }
     };
-  }, [closePeerConnection, createObsLoopbackOffer, handleIncomingOffer, pcName, roomCode]);
+  }, [roomCode]);
 
-  // Firestore Cloud Signaling Backup (guarantees QR pairing works even without local WS)
+  // Firestore Cloud Signaling Channel (guarantees pairing across dev/shared origins & Wi-Fi)
+  // Depends ONLY on [roomCode] so it NEVER unsubscribes or wipes answerSdp mid-handshake.
   useEffect(() => {
     let active = true;
+    let unsubObs: (() => void) | null = null;
+
+    const unsubRoom = subscribeToRoom(
+      roomCode,
+      (room) => {
+        if (!active || !room) return;
+        setFirestoreReady(true);
+        if (room.phoneName) {
+          setTelemetry((prev) => ({
+            ...prev,
+            deviceName: prev.deviceName || room.phoneName,
+            model: prev.model || room.phoneName,
+          }));
+        }
+        if (
+          room.capabilities &&
+          typeof room.capabilities === 'object' &&
+          'devices' in room.capabilities
+        ) {
+          setCapabilities(room.capabilities as CameraCapabilities);
+        }
+        if (room.phoneOnline) {
+          setPhoneOnline(true);
+          if (!manuallyDisconnectedRef.current) {
+            setConnectionStatus((prev) =>
+              prev === 'connected' || prev === 'connecting' ? prev : 'device-found'
+            );
+          }
+        } else if (
+          rtcPcRef.current?.connectionState !== 'connected' &&
+          rtcPcRef.current?.connectionState !== 'connecting'
+        ) {
+          setPhoneOnline(false);
+          if (!manuallyDisconnectedRef.current) {
+            setConnectionStatus('searching');
+          }
+        }
+        if (
+          room.offerId &&
+          room.offerSdp &&
+          room.offerId !== lastProcessedOfferIdRef.current &&
+          !manuallyDisconnectedRef.current
+        ) {
+          void handleIncomingOfferRef.current(room.offerSdp, 'firestore', room.offerId, roomCode);
+        }
+        if (Array.isArray(room.phoneIceCandidates) && rtcPcRef.current) {
+          for (const enc of room.phoneIceCandidates) {
+            if (processedPhoneIceRef.current.has(enc)) continue;
+            processedPhoneIceRef.current.add(enc);
+            const cand = decodeIceCandidate(enc);
+            if (!cand) continue;
+            if (rtcPcRef.current.remoteDescription) {
+              void rtcPcRef.current.addIceCandidate(cand).catch(() => {});
+            } else {
+              pendingIceRef.current.push(cand);
+            }
+          }
+        }
+      },
+      () => {
+        if (active) setFirestoreReady(false);
+      }
+    );
+
+    // Wait for parent webrtc_rooms/{roomCode} document creation BEFORE subscribing to
+    // subcollection viewers/obs-primary so Firestore exists() security rule always passes.
     void createOrResetPcRoom({
       code: roomCode,
       sessionToken: sessionTokenRef.current,
-      pcName,
-    });
+      pcName: pcNameRef.current,
+    }).then((created) => {
+      if (!active) return;
+      setFirestoreReady(created);
+      if (!created) return;
 
-    const unsubRoom = subscribeToRoom(roomCode, (room) => {
-      if (!active || !room) return;
-      if (room.phoneName) {
-        setTelemetry((prev) => ({
-          ...prev,
-          deviceName: prev.deviceName || room.phoneName,
-          model: prev.model || room.phoneName,
-        }));
-      }
-      if (room.capabilities && typeof room.capabilities === 'object' && 'devices' in room.capabilities) {
-        setCapabilities(room.capabilities as CameraCapabilities);
-      }
-      if (room.phoneOnline) {
-        setPhoneOnline(true);
-        if (!manuallyDisconnectedRef.current) {
-          setConnectionStatus((prev) => (prev === 'connected' ? 'connected' : 'device-found'));
+      unsubObs = subscribeToObsViewer(roomCode, (viewer) => {
+        if (!active || !viewer) return;
+        if (viewer.requestNonce > lastObsReqNonceRef.current && remoteStreamRef.current) {
+          lastObsReqNonceRef.current = viewer.requestNonce;
+          void createObsLoopbackOfferRef.current(undefined, true);
         }
-      }
-      if (
-        room.offerId &&
-        room.offerSdp &&
-        room.offerId !== lastProcessedOfferIdRef.current &&
-        !manuallyDisconnectedRef.current
-      ) {
-        // Only answer Firestore offer if WebRTC isn't already connected via WS
-        const pcState = rtcPcRef.current?.connectionState;
-        if (pcState !== 'connected') {
-          lastProcessedOfferIdRef.current = room.offerId;
-          void handleIncomingOffer(room.offerSdp, 'firestore', room.offerId, roomCode);
+        const obsPc = vcamWebPeersRef.current.get('obs-primary');
+        if (
+          obsPc &&
+          viewer.answerSdp &&
+          viewer.answerForOfferId &&
+          viewer.answerForOfferId !== lastObsAnswerOfferIdRef.current
+        ) {
+          lastObsAnswerOfferIdRef.current = viewer.answerForOfferId;
+          void obsPc.setRemoteDescription({ type: 'answer', sdp: viewer.answerSdp }).catch(() => {});
         }
-      }
-      if (Array.isArray(room.phoneIceCandidates) && rtcPcRef.current) {
-        for (const enc of room.phoneIceCandidates) {
-          if (processedPhoneIceRef.current.has(enc)) continue;
-          processedPhoneIceRef.current.add(enc);
-          const cand = decodeIceCandidate(enc);
-          if (!cand) continue;
-          if (rtcPcRef.current.remoteDescription) {
-            void rtcPcRef.current.addIceCandidate(cand).catch(() => {});
-          } else {
-            pendingIceRef.current.push(cand);
+        if (obsPc && Array.isArray(viewer.viewerIceCandidates)) {
+          for (const enc of viewer.viewerIceCandidates) {
+            if (obsProcessedViewerIceRef.current.has(enc)) continue;
+            obsProcessedViewerIceRef.current.add(enc);
+            const cand = decodeIceCandidate(enc);
+            if (cand) void obsPc.addIceCandidate(cand).catch(() => {});
           }
         }
-      }
-    });
-
-    const unsubObs = subscribeToObsViewer(roomCode, (viewer) => {
-      if (!active || !viewer) return;
-      if (viewer.requestNonce > lastObsReqNonceRef.current && remoteStreamRef.current) {
-        lastObsReqNonceRef.current = viewer.requestNonce;
-        void createObsLoopbackOffer(undefined, true);
-      }
-      const obsPc = vcamWebPeersRef.current.get('obs-primary');
-      if (
-        obsPc &&
-        viewer.answerSdp &&
-        viewer.answerForOfferId &&
-        viewer.answerForOfferId !== lastObsAnswerOfferIdRef.current
-      ) {
-        lastObsAnswerOfferIdRef.current = viewer.answerForOfferId;
-        void obsPc.setRemoteDescription({ type: 'answer', sdp: viewer.answerSdp }).catch(() => {});
-      }
-      if (obsPc && Array.isArray(viewer.viewerIceCandidates)) {
-        for (const enc of viewer.viewerIceCandidates) {
-          if (obsProcessedViewerIceRef.current.has(enc)) continue;
-          obsProcessedViewerIceRef.current.add(enc);
-          const cand = decodeIceCandidate(enc);
-          if (cand) void obsPc.addIceCandidate(cand).catch(() => {});
-        }
-      }
+      });
     });
 
     return () => {
       active = false;
       unsubRoom();
-      unsubObs();
+      if (unsubObs) unsubObs();
       void updatePcRoomFields(roomCode, { pcOnline: false });
     };
-  }, [createObsLoopbackOffer, handleIncomingOffer, pcName, roomCode]);
+  }, [roomCode]);
+
+  // Re-attach live MediaStream to <video> whenever returning to the Live Camera tab
+  useEffect(() => {
+    if (activeTab !== 'camera' || !hasLiveVideo) return;
+    const vid = videoRef.current;
+    const stream = remoteStreamRef.current;
+    if (vid && stream && vid.srcObject !== stream) {
+      vid.srcObject = stream;
+      void vid.play().catch(() => {});
+    }
+  }, [activeTab, hasLiveVideo]);
+
+  // Same-Wi-Fi Auto-Discovery Beacon via Firestore (works seamlessly across LAN, Dev & Shared URLs)
+  useEffect(() => {
+    const wifiGroupId = networkInfo?.wifiGroupId;
+    if (!wifiGroupId) return;
+
+    const announce = () => {
+      void publishWifiDiscoveryBeacon({
+        wifiGroupId,
+        roomCode,
+        pcName: pcNameRef.current,
+        platform: 'Windows Desktop',
+        phoneConnected: phoneOnlineRef.current,
+      });
+    };
+
+    announce();
+    const timer = window.setInterval(announce, 20000);
+    return () => {
+      window.clearInterval(timer);
+      void removeWifiDiscoveryBeacon(wifiGroupId, roomCode);
+    };
+  }, [networkInfo?.wifiGroupId, pcName, phoneOnline, roomCode]);
 
   // Live Inbound WebRTC Stats Poller (1 Hz)
   useEffect(() => {
@@ -885,12 +996,14 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
 
   const handleDisconnect = () => {
     manuallyDisconnectedRef.current = true;
+    lastProcessedOfferIdRef.current = '';
     closePeerConnection();
     setConnectionStatus('disconnected');
   };
 
   const handleReconnect = () => {
     manuallyDisconnectedRef.current = false;
+    lastProcessedOfferIdRef.current = '';
     setFirewallWarning(null);
     setConnectionStatus(phoneOnline ? 'connecting' : 'searching');
     sendWs({ type: 'rtc:restart', target: 'phone' });
@@ -1103,7 +1216,14 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
                       appear automatically for 1-tap connection.
                     </p>
 
-                    <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                    <div className="mt-4 flex items-center gap-2 text-xs text-slate-500">
+                      <span>Pairing Code:</span>
+                      <code className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-sm font-bold tracking-[0.2em] text-[#1D4ED8]">
+                        {roomCode}
+                      </code>
+                    </div>
+
+                    <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
                       <button
                         type="button"
                         onClick={() => setShowQrModal((prev) => !prev)}
@@ -1151,10 +1271,10 @@ export const LensLinkDesktopClient: React.FC<LensLinkDesktopClientProps> = ({ on
                       </div>
                     )}
 
-                    {(firewallWarning || !wsReachable) && (
+                    {(firewallWarning || (!wsReachable && !firestoreReady)) && (
                       <div className="mt-5 max-w-lg rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-left text-xs text-amber-800">
                         {firewallWarning ||
-                          'Local network discovery socket paused. Ensure Windows Firewall allows Private Wi-Fi access (port 3000) or pair via QR code.'}
+                          'Network signaling is temporarily unreachable. Check your Wi-Fi connection and Windows Firewall settings, then tap Reconnect.'}
                       </div>
                     )}
                   </div>

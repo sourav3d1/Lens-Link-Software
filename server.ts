@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -130,6 +131,42 @@ function getLanIps(): string[] {
 
   candidates.sort((a, b) => b.score - a.score);
   return candidates.map((c) => c.ip);
+}
+
+function getClientWifiGroupId(req: express.Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  const rawFirst = Array.isArray(xff)
+    ? xff[0]
+    : typeof xff === 'string'
+      ? xff.split(',')[0]
+      : '';
+  let ip = (rawFirst || req.socket.remoteAddress || '').trim();
+  if (ip.startsWith('::ffff:')) {
+    ip = ip.slice(7);
+  }
+  // When running locally on a LAN PC (localhost/127.0.0.1/::1 or private LAN subnet),
+  // collapse all clients on the same local /24 subnet into a shared local LAN key
+  // so PC on localhost and phone on 192.168.x.y get the exact same wifiGroupId.
+  const isPrivateOrLoopback =
+    !ip ||
+    ip === '127.0.0.1' ||
+    ip === '::1' ||
+    ip.startsWith('192.168.') ||
+    ip.startsWith('10.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip);
+
+  let groupSeed = ip;
+  if (isPrivateOrLoopback) {
+    const primaryLan = getLanIps()[0] || 'local-lan';
+    const parts = primaryLan.split('.');
+    groupSeed = parts.length === 4 ? `lan:${parts[0]}.${parts[1]}.${parts[2]}` : `lan:${primaryLan}`;
+  }
+
+  return crypto
+    .createHash('sha256')
+    .update(`lenslink-wifi-v1:${groupSeed}`)
+    .digest('hex')
+    .slice(0, 32);
 }
 
 function getDiscoveredPcs() {
@@ -272,12 +309,21 @@ async function startServer() {
       preferredOrigin = `http://${preferredIp}:${PORT}`;
     }
 
+    // When opened inside AI Studio's private dev preview (ais-dev-*), route smartphone
+    // QR codes to the public Shared App URL (ais-pre-*) so phones connect without dev cookies.
+    const mobileOrigin = preferredOrigin.includes('://ais-dev-')
+      ? preferredOrigin.replace('://ais-dev-', '://ais-pre-')
+      : preferredOrigin;
+
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       lanIps,
       preferredIp,
       port: PORT,
       hostname: os.hostname(),
       preferredOrigin,
+      mobileOrigin,
+      wifiGroupId: getClientWifiGroupId(req),
       wsPath: '/ws',
     });
   });
@@ -751,7 +797,7 @@ async function startServer() {
         middlewareMode: true,
         allowedHosts: true,
         hmr: process.env.DISABLE_HMR === 'true' ? false : { server, path: '/vite-hmr' },
-        ws: { server, path: '/vite-hmr' },
+        ws: process.env.DISABLE_HMR === 'true' ? false : { server, path: '/vite-hmr' },
         watch: process.env.DISABLE_HMR === 'true' ? null : {},
       },
       appType: 'spa',

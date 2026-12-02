@@ -132,6 +132,8 @@ export interface StreamStats {
 export interface NetworkInfo {
   port: number;
   preferredOrigin: string;
+  mobileOrigin?: string;
+  wifiGroupId?: string;
   lanIps: string[];
   hostname: string;
   wsPath: string;

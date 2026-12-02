@@ -32,25 +32,30 @@ if (isMobileAppRoute) {
   document.title = 'LensLink Cam — Wireless Phone Webcam';
 }
 
-const updateSW = registerSW({
-  immediate: true,
-  onNeedRefresh() {
-    void updateSW(true);
-  },
-  onRegisteredSW(_swUrl, registration) {
-    if (registration) {
-      void registration.update().catch(() => {});
-    }
-  },
-});
-
-if ('serviceWorker' in navigator) {
-  let reloading = false;
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (reloading) return;
-    reloading = true;
-    window.location.reload();
+if (import.meta.env.PROD) {
+  const updateSW = registerSW({
+    immediate: true,
+    onNeedRefresh() {
+      void updateSW(true);
+    },
+    onRegisteredSW(_swUrl, registration) {
+      if (registration) {
+        void registration.update().catch(() => {});
+      }
+    },
   });
+} else if ('serviceWorker' in navigator) {
+  // Clean up any stale or incompatible dev-mode service workers from earlier sessions
+  void navigator.serviceWorker
+    .getRegistrations()
+    .then((registrations) => Promise.all(registrations.map((reg) => reg.unregister())))
+    .catch(() => {});
+  if ('caches' in window) {
+    void caches
+      .keys()
+      .then((keys) => Promise.all(keys.map((key) => caches.delete(key))))
+      .catch(() => {});
+  }
 }
 
 createRoot(document.getElementById('root')!).render(

@@ -12,7 +12,7 @@ export const ADMIN_EMAIL = 'sourav3d1@gmail.com';
 
 async function testConnection() {
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await getDocFromServer(doc(db, 'download_bundles', 'windows-vcam'));
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Please check your Firebase configuration.');

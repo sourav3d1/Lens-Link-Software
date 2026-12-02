@@ -24,6 +24,12 @@ service cloud.firestore {
         && code.matches('^[A-Z0-9]{6}$');
     }
 
+    function isWifiGroupId(groupId) {
+      return groupId is string
+        && groupId.size() == 32
+        && groupId.matches('^[a-f0-9]{32}$');
+    }
+
     function isObsViewerId(viewerId) {
       return isValidId(viewerId) && viewerId == 'obs-primary';
     }
@@ -111,6 +117,33 @@ service cloud.firestore {
       return listVal is list
         && listVal.size() <= 24
         && (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() <= 600));
+    }
+
+    function isValidDiscoveryList(listVal) {
+      return listVal is list
+        && listVal.size() <= 6
+        && (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() <= 140));
+    }
+
+    function isValidWifiDiscovery(data, wifiGroupId) {
+      return data.keys().hasAll([
+          'groupId',
+          'entries',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'groupId',
+          'entries',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.groupId is string
+        && data.groupId == wifiGroupId
+        && isWifiGroupId(data.groupId)
+        && isValidDiscoveryList(data.entries)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     function isValidWebRtcRoom(data, roomCode) {
@@ -289,6 +322,29 @@ service cloud.firestore {
         ]);
 
       allow delete: if isAdmin() && isCanonicalBundleId(bundleId);
+    }
+
+    match /wifi_discovery/{wifiGroupId} {
+      // Ephemeral zero-PII same-Wi-Fi PC discovery keyed by 32-char SHA-256 network hash
+      allow get: if isWifiGroupId(wifiGroupId);
+      allow list: if false;
+
+      allow create: if isWifiGroupId(wifiGroupId)
+        && isValidWifiDiscovery(incoming(), wifiGroupId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isWifiGroupId(wifiGroupId)
+        && isValidWifiDiscovery(incoming(), wifiGroupId)
+        && incoming().groupId == existing().groupId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'entries',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
     }
 
     match /webrtc_rooms/{roomCode} {

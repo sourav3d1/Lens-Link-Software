@@ -7,8 +7,13 @@ import {
   Unsubscribe,
   updateDoc,
 } from 'firebase/firestore';
-import { CameraCapabilities, CameraSettings } from '../types/lenslink';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { CameraCapabilities, CameraSettings, DiscoveredPc } from '../types/lenslink';
+import { db } from './firebase';
+
+function logSignalingIssue(op: string, path: string, error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  console.warn(`[LensLink Signaling] ${op} ${path}: ${message}`);
+}
 
 export interface FirestoreRoomDoc {
   code: string;
@@ -140,9 +145,7 @@ export async function createOrResetPcRoom(params: {
     });
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
-      handleFirestoreError(error, OperationType.WRITE, docPath);
-    }
+    logSignalingIssue('write', docPath, error);
     return false;
   }
 }
@@ -203,9 +206,7 @@ export async function updatePcRoomFields(
     await updateDoc(doc(db, 'webrtc_rooms', cleanCode), payload);
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
-      handleFirestoreError(error, OperationType.UPDATE, docPath);
-    }
+    logSignalingIssue('update', docPath, error);
     return false;
   }
 }
@@ -244,15 +245,21 @@ export async function updatePhoneRoomFields(
     payload.settings = sanitizeForFirestore(fields.settings);
   }
 
-  try {
-    await updateDoc(doc(db, 'webrtc_rooms', cleanCode), payload);
-    return true;
-  } catch (error) {
-    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
-      handleFirestoreError(error, OperationType.UPDATE, docPath);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await updateDoc(doc(db, 'webrtc_rooms', cleanCode), payload);
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message.toLowerCase() : '';
+      if (msg.includes('no document to update') || msg.includes('not-found')) {
+        await new Promise((resolve) => window.setTimeout(resolve, 450));
+        continue;
+      }
+      logSignalingIssue('update', docPath, error);
+      return false;
     }
-    return false;
   }
+  return false;
 }
 
 export function subscribeToRoom(
@@ -272,9 +279,7 @@ export function subscribeToRoom(
       onData(snap.data() as FirestoreRoomDoc);
     },
     (error) => {
-      if (error.message.toLowerCase().includes('permission')) {
-        handleFirestoreError(error, OperationType.GET, docPath);
-      }
+      logSignalingIssue('subscribe', docPath, error);
       onError?.(error);
     }
   );
@@ -331,9 +336,7 @@ export async function requestObsViewerStream(code: string): Promise<boolean> {
     });
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
-      handleFirestoreError(error, OperationType.WRITE, docPath);
-    }
+    logSignalingIssue('write', docPath, error);
     return false;
   }
 }
@@ -361,9 +364,7 @@ export async function updateObsViewerFromPc(
     await updateDoc(doc(db, 'webrtc_rooms', cleanCode, 'viewers', OBS_VIEWER_ID), payload);
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
-      handleFirestoreError(error, OperationType.UPDATE, docPath);
-    }
+    logSignalingIssue('update', docPath, error);
     return false;
   }
 }
@@ -399,9 +400,7 @@ export async function updateObsViewerFromClient(
     await updateDoc(doc(db, 'webrtc_rooms', cleanCode, 'viewers', OBS_VIEWER_ID), payload);
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
-      handleFirestoreError(error, OperationType.UPDATE, docPath);
-    }
+    logSignalingIssue('update', docPath, error);
     return false;
   }
 }
@@ -423,9 +422,166 @@ export function subscribeToObsViewer(
       onData(snap.data() as FirestoreObsViewerDoc);
     },
     (error) => {
-      if (error.message.toLowerCase().includes('permission')) {
-        handleFirestoreError(error, OperationType.GET, docPath);
+      logSignalingIssue('subscribe', docPath, error);
+      onError?.(error);
+    }
+  );
+}
+
+// =========================================================================
+// Same-Wi-Fi Automatic PC Discovery via Firestore (/wifi_discovery/{hash})
+// =========================================================================
+
+const WIFI_GROUP_RE = /^[a-f0-9]{32}$/;
+const DISCOVERY_TTL_MS = 90_000;
+
+function encodeDiscoveryEntry(pc: {
+  roomCode: string;
+  pcName: string;
+  platform: string;
+  lastSeenMs: number;
+  phoneConnected: boolean;
+}): string {
+  const safeName = pc.pcName.replace(/[|\r\n]/g, ' ').trim().slice(0, 36) || 'Windows PC';
+  const safePlatform = pc.platform.replace(/[|\r\n]/g, ' ').trim().slice(0, 28) || 'Windows Desktop';
+  const entry = `${pc.roomCode}|${safeName}|${safePlatform}|${Math.floor(pc.lastSeenMs)}|${
+    pc.phoneConnected ? '1' : '0'
+  }`;
+  return entry.slice(0, 140);
+}
+
+function decodeDiscoveryEntries(raw: unknown): DiscoveredPc[] {
+  if (!Array.isArray(raw)) return [];
+  const now = Date.now();
+  const byCode = new Map<string, DiscoveredPc>();
+
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const parts = item.split('|');
+    if (parts.length < 5) continue;
+    const roomCode = parts[0].trim().toUpperCase();
+    if (!ROOM_CODE_RE.test(roomCode)) continue;
+    const pcName = parts[1].trim() || 'Windows PC';
+    const platform = parts[2].trim() || 'Windows Desktop';
+    const lastSeenMs = Number(parts[3]);
+    const phoneConnected = parts[4] === '1';
+    if (!Number.isFinite(lastSeenMs) || now - lastSeenMs > DISCOVERY_TTL_MS) continue;
+
+    const prev = byCode.get(roomCode);
+    if (!prev || lastSeenMs > prev.lastSeenMs) {
+      byCode.set(roomCode, {
+        roomCode,
+        pcName,
+        platform,
+        lanHint: 'Same Wi-Fi',
+        phoneConnected,
+        lastSeenMs,
+      });
+    }
+  }
+
+  return Array.from(byCode.values()).sort((a, b) => b.lastSeenMs - a.lastSeenMs);
+}
+
+export async function publishWifiDiscoveryBeacon(params: {
+  wifiGroupId: string;
+  roomCode: string;
+  pcName: string;
+  platform?: string;
+  phoneConnected: boolean;
+}): Promise<boolean> {
+  const groupId = (params.wifiGroupId || '').trim().toLowerCase();
+  const roomCode = (params.roomCode || '').trim().toUpperCase();
+  if (!WIFI_GROUP_RE.test(groupId) || !ROOM_CODE_RE.test(roomCode)) return false;
+
+  const docPath = `wifi_discovery/${groupId}`;
+  const groupRef = doc(db, 'wifi_discovery', groupId);
+
+  try {
+    const snap = await getDoc(groupRef);
+    const now = Date.now();
+    const existingList = snap.exists() ? decodeDiscoveryEntries(snap.data().entries) : [];
+    const filtered = existingList.filter((item) => item.roomCode !== roomCode);
+    const nextList = [
+      {
+        roomCode,
+        pcName: sanitizePcName(params.pcName),
+        platform: params.platform || 'Windows Desktop',
+        lastSeenMs: now,
+        phoneConnected: params.phoneConnected,
+      },
+      ...filtered,
+    ].slice(0, 6);
+
+    const encodedEntries = nextList.map(encodeDiscoveryEntry);
+
+    if (snap.exists()) {
+      await updateDoc(groupRef, {
+        entries: encodedEntries,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(groupRef, {
+        groupId,
+        entries: encodedEntries,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return true;
+  } catch (error) {
+    logSignalingIssue('write', docPath, error);
+    return false;
+  }
+}
+
+export async function removeWifiDiscoveryBeacon(
+  wifiGroupId: string,
+  roomCode: string
+): Promise<void> {
+  const groupId = (wifiGroupId || '').trim().toLowerCase();
+  const cleanCode = (roomCode || '').trim().toUpperCase();
+  if (!WIFI_GROUP_RE.test(groupId) || !ROOM_CODE_RE.test(cleanCode)) return;
+
+  const groupRef = doc(db, 'wifi_discovery', groupId);
+  try {
+    const snap = await getDoc(groupRef);
+    if (!snap.exists()) return;
+    const remaining = decodeDiscoveryEntries(snap.data().entries)
+      .filter((item) => item.roomCode !== cleanCode)
+      .slice(0, 6)
+      .map(encodeDiscoveryEntry);
+
+    await updateDoc(groupRef, {
+      entries: remaining,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
+export function subscribeToWifiDiscovery(
+  wifiGroupId: string,
+  onData: (pcs: DiscoveredPc[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const groupId = (wifiGroupId || '').trim().toLowerCase();
+  if (!WIFI_GROUP_RE.test(groupId)) {
+    return () => {};
+  }
+  const docPath = `wifi_discovery/${groupId}`;
+  return onSnapshot(
+    doc(db, 'wifi_discovery', groupId),
+    (snap) => {
+      if (!snap.exists()) {
+        onData([]);
+        return;
       }
+      onData(decodeDiscoveryEntries(snap.data().entries));
+    },
+    (error) => {
+      logSignalingIssue('subscribe', docPath, error);
       onError?.(error);
     }
   );
